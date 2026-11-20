@@ -51,11 +51,16 @@ type Config struct {
 	ZeroconfBackend               string
 	ZeroconfInterfacesToAdvertise []string
 
-	FlacEnabled bool
+	FlacEnabled   bool
+	DeviceIsGroup bool
 
 	// PreferFirewallFriendlyPorts tries accesspoints on 443 and 80 before the
 	// default 4070, which some networks block outbound.
 	PreferFirewallFriendlyPorts bool
+	// AccesspointPorts is the port order to try accesspoints in, e.g. [80, 443]
+	// where 443 is intercepted but 80 passes. Overrides
+	// PreferFirewallFriendlyPorts when set.
+	AccesspointPorts []int
 
 	// ImageSize selects which cover-art image variant the API server returns:
 	// "default", "small", "medium", "large", "xlarge".
@@ -69,14 +74,15 @@ type Config struct {
 }
 
 // MetadataConfig configures the in-memory track metadata cache behind the
-// next_track status field and the /context/tracks listing. Everything here is
-// opt-in: a headless speaker has no use for metadata beyond the playing track
-// and should not pay network requests for it.
+// next_track status field, the tracks of /player/queue and the
+// /context/tracks listing. Everything here is opt-in: a headless speaker has
+// no use for metadata beyond the playing track and should not pay network
+// requests for it.
 type MetadataConfig struct {
 	// Enabled turns on the metadata cache, the batched fetch of metadata for
-	// the tracks around the playback position, and the /context/tracks
-	// endpoint. Off, the daemon performs no metadata request playback does not
-	// need.
+	// the tracks around the playback position, the track metadata of
+	// /player/queue, and the /context/tracks endpoint. Off, the daemon performs
+	// no metadata request playback does not need.
 	Enabled bool
 	// ContextSweep additionally resolves metadata for the whole context when
 	// one starts playing, so every track is known before the user skips

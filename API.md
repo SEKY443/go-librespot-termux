@@ -10,6 +10,7 @@ The REST API documentation is available as OpenAPI specification: [api-spec.yml]
 
 The websocket endpoint is available at `/events`. The following events are emitted:
 
+- `cluster`: The Spotify Connect cluster changed; the data is the `GET /connect/devices` response
 - `active`: The device has become active
 - `inactive`: The device has become inactive
 - `metadata`: A new track was loaded, the following metadata is available:
@@ -71,3 +72,4 @@ The websocket endpoint is available at `/events`. The following events are emitt
     - `value`: Whether repeating context is enabled
 - `repeat_track`: The player repeating track setting changed
     - `value`: Whether repeating track is enabled
+- `queue`: The `GET /player/queue` response changed, or the session ended and the endpoint now answers 204
