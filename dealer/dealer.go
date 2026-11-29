@@ -16,7 +16,11 @@ import (
 )
 
 const (
-	pingInterval = 30 * time.Second
+	// A ping goes out every pingInterval and the connection is dropped when
+	// its pong has not come back within pongTimeout, so a connection that went
+	// silent is replaced within pingInterval+pongTimeout.
+	pingInterval = 15 * time.Second
+	pongTimeout  = 10 * time.Second
 	timeout      = 10 * time.Second
 
 	// reconnectMaxElapsedTime bounds how long recvLoop keeps retrying a dropped
@@ -25,6 +29,14 @@ const (
 	// would silently go nowhere. Giving up promptly instead hands the player
 	// back to the daemon, which rebuilds the session from scratch.
 	reconnectMaxElapsedTime = 30 * time.Second
+
+	// While a receiver holds recvLoop, a missing pong only waits. Once it has
+	// been missing for stuckAfter since its ping, longer than a command takes
+	// to be answered (spclient requests of up to 30 s), the receiver is
+	// presumed stuck and a warning is logged every stuckWarnInterval until the
+	// pong is read.
+	stuckAfter        = 40 * time.Second
+	stuckWarnInterval = 30 * time.Second
 )
 
 var ErrDealerClosed = errors.New("dealer closed")
@@ -48,14 +60,11 @@ type Dealer struct {
 	lastPong     time.Time
 	lastPongLock sync.Mutex
 
-	// dispatchCh hands parsed "message"/"request" frames from recvLoop to
-	// dispatchLoop. Handling a request blocks until the consumer replies (up to
-	// the daemon's 30s command timeout, e.g. while loading a new track), so it
-	// must not run on recvLoop's own goroutine: that would stall reading the
-	// next frame off the wire, including the pong replies the ping/pong
-	// watchdog depends on. Buffered so a short burst of frames doesn't stall
-	// recvLoop either; a single dispatcher goroutine preserves arrival order.
-	dispatchCh chan *RawMessage
+	// readerBusy is set while recvLoop hands a message or a request over to
+	// its receiver, during which it reads nothing, and readerFreeSince is when
+	// it last went back to reading. Both are guarded by lastPongLock.
+	readerBusy      bool
+	readerFreeSince time.Time
 
 	// connMu protects conn pointer state.
 	connMu sync.RWMutex
@@ -82,7 +91,6 @@ func NewDealer(log librespot.Logger, client *http.Client, dealerAddr librespot.G
 		ctx:              ctx,
 		cancel:           cancel,
 		done:             make(chan struct{}),
-		dispatchCh:       make(chan *RawMessage, 8),
 		requestReceivers: map[string]requestReceiver{},
 	}
 }
@@ -162,7 +170,6 @@ func (d *Dealer) startReceiving() {
 		d.log.Tracef("starting dealer recv loop")
 		d.resetPongDeadline()
 		go d.pingTicker()
-		go d.dispatchLoop()
 		go d.recvLoop()
 	})
 }
@@ -170,23 +177,42 @@ func (d *Dealer) startReceiving() {
 func (d *Dealer) pingTicker() {
 	ticker := time.NewTicker(pingInterval)
 
+	// pongDeadline fires pongTimeout after the last ping went out on pingConn,
+	// and is nil while no ping is waiting for its pong.
+	var pongDeadline <-chan time.Time
+	var pingConn *websocket.Conn
+	var pingSent time.Time
+	var stuckWarned time.Time
+
 loop:
 	for {
 		select {
 		case <-d.done:
 			break loop
-		case <-ticker.C:
-			timePassed := d.timeSinceLastPong()
-			if timePassed > pingInterval+timeout {
-				d.log.Errorf("did not receive last pong from dealer, %.0fs passed", timePassed.Seconds())
-
-				// closing the connection should make the read on the "recvLoop" fail,
-				// continue hoping for a new connection
-				d.closeConn(websocket.StatusServiceRestart)
+		case <-pongDeadline:
+			pongDeadline = nil
+			answered, wait, busy := d.pongWait(pingSent)
+			if answered {
+				continue
+			} else if wait > 0 {
+				passed := time.Since(pingSent)
+				if busy && passed >= stuckAfter && time.Since(stuckWarned) >= stuckWarnInterval {
+					d.log.Errorf("did not receive last pong from dealer, %.0fs passed", passed.Seconds())
+					stuckWarned = time.Now()
+				}
+				pongDeadline = time.After(wait)
 				continue
 			}
 
+			d.log.Errorf("did not receive pong from dealer within %.0fs", pongTimeout.Seconds())
+
+			// The link is presumed dead, so a close handshake would only wait
+			// for its own timeout. Closing should make the read on the
+			// "recvLoop" fail, continue hoping for a new connection.
+			_ = pingConn.CloseNow()
+		case <-ticker.C:
 			ctx, cancel := context.WithTimeout(d.ctx, timeout)
+			sent := time.Now()
 			conn, err := d.writeConn(ctx, websocket.MessageText, []byte("{\"type\":\"ping\"}"))
 			cancel()
 
@@ -203,6 +229,13 @@ loop:
 				// continue hoping for a new connection
 				d.closeConnRef(conn, websocket.StatusServiceRestart)
 				continue
+			}
+
+			// While a ping is still waiting for its pong, keep timing that one:
+			// a later ping would push back the deadline of a dead connection.
+			if answered, _, _ := d.pongWait(pingSent); pongDeadline == nil || answered {
+				pingConn, pingSent, stuckWarned = conn, sent, time.Time{}
+				pongDeadline = time.After(pongTimeout)
 			}
 		}
 	}
@@ -245,15 +278,16 @@ loop:
 			}
 
 			switch message.Type {
-			case "message", "request":
-				// Handed off rather than handled here: processing a request
-				// blocks until the daemon replies, which must not stall this
-				// loop's next read (see dispatchCh's doc comment).
-				select {
-				case d.dispatchCh <- &message:
-				case <-d.done:
-					break loop
-				}
+			case "message":
+				d.setReaderBusy(true)
+				d.handleMessage(&message)
+				d.setReaderBusy(false)
+				break
+			case "request":
+				d.setReaderBusy(true)
+				d.handleRequest(&message)
+				d.setReaderBusy(false)
+				break
 			case "ping":
 				// we never receive ping messages
 				break
@@ -335,16 +369,49 @@ func (d *Dealer) reconnect() error {
 	return nil
 }
 
+// resetPongDeadline counts a new connection as an answer to the pings sent on
+// the previous one.
 func (d *Dealer) resetPongDeadline() {
 	d.lastPongLock.Lock()
-	d.lastPong = time.Now().Add(pingInterval)
+	d.lastPong = time.Now()
 	d.lastPongLock.Unlock()
 }
 
-func (d *Dealer) timeSinceLastPong() time.Duration {
+func (d *Dealer) setReaderBusy(busy bool) {
+	d.lastPongLock.Lock()
+	d.readerBusy = busy
+	if !busy {
+		d.readerFreeSince = time.Now()
+	}
+	d.lastPongLock.Unlock()
+}
+
+// pongWait reports whether the ping sent at sent was answered and, if not,
+// how much longer to wait for its pong: zero or less means it is overdue.
+// busy reports that a receiver holds recvLoop, which is what the pong waits on.
+//
+// A pong is seen only once recvLoop reads it, and recvLoop reads nothing
+// while a receiver takes a message or a request, which lasts as long as the
+// player takes to process a command (a transfer makes spclient requests of up
+// to 30 s). So the pong's time runs only while recvLoop is reading: from the
+// ping, or from when recvLoop went back to reading if that is later. Closing
+// the connection sooner would gain nothing, as recvLoop cannot reconnect
+// before the receiver lets it go, and it would lose the command's reply.
+func (d *Dealer) pongWait(sent time.Time) (answered bool, wait time.Duration, busy bool) {
 	d.lastPongLock.Lock()
 	defer d.lastPongLock.Unlock()
-	return time.Since(d.lastPong)
+
+	if !d.lastPong.Before(sent) {
+		return true, 0, false
+	} else if d.readerBusy {
+		return false, pongTimeout, true
+	}
+
+	from := sent
+	if d.readerFreeSince.After(from) {
+		from = d.readerFreeSince
+	}
+	return false, time.Until(from.Add(pongTimeout)), false
 }
 
 func (d *Dealer) closeConn(status websocket.StatusCode) {
