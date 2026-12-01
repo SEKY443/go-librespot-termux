@@ -101,12 +101,14 @@ type ApiConnectDevices struct {
 
 // ApiConnectNowPlaying The cluster's player state, as reported by the active device
 type ApiConnectNowPlaying struct {
-	AlbumName  string `json:"album_name"`
-	ArtistName string `json:"artist_name"`
-	ContextUri string `json:"context_uri"`
-	Duration   int64  `json:"duration"`
-	Paused     bool   `json:"paused"`
-	Playing    bool   `json:"playing"`
+	// AlbumCoverUrl Cover image URL, null when the active device names none
+	AlbumCoverUrl *string `json:"album_cover_url"`
+	AlbumName     string  `json:"album_name"`
+	ArtistName    string  `json:"artist_name"`
+	ContextUri    string  `json:"context_uri"`
+	Duration      int64   `json:"duration"`
+	Paused        bool    `json:"paused"`
+	Playing       bool    `json:"playing"`
 
 	// Position Position in milliseconds, extrapolated to the time of the response
 	Position  int64  `json:"position"`

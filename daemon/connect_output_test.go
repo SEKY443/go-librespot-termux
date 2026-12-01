@@ -3,10 +3,14 @@
 package daemon
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
+	librespot "github.com/devgianlu/go-librespot"
 	connectpb "github.com/devgianlu/go-librespot/proto/spotify/connectstate"
+	extmetadatapb "github.com/devgianlu/go-librespot/proto/spotify/extendedmetadata"
 	"github.com/stretchr/testify/require"
 )
 
@@ -81,4 +85,83 @@ func TestConnectControlRequestPlay(t *testing.T) {
 
 	_, _, _, err = connectControlRequest(ApiRequest{Data: ApiConnectCommand{Endpoint: "play", Uri: "spotify:album:a", SkipToUri: "http://x"}})
 	require.ErrorIs(t, err, ErrBadRequest)
+}
+
+// Spotify's own clients may name only the uri of what they play, leaving the
+// metadata a controller draws from empty.
+func TestConnectDevicesLooksUpWhatTheDeviceDoesNotName(t *testing.T) {
+	uri := trackUri(0x01)
+	fetch, requests := recordingFetch(echoMetadata)
+	cache := newTrackMetaCache(10)
+	p := &AppPlayer{
+		ctx:      context.Background(),
+		app:      &App{deviceId: thisDevice, cfg: &Config{}},
+		prodInfo: &ProductInfo{},
+		meta:     &metaFetcher{log: &librespot.NullLogger{}, cache: cache, fetch: fetch, cached: make(chan struct{}, 1)},
+	}
+	p.setCluster(&connectpb.Cluster{
+		ActiveDeviceId: otherDevice,
+		PlayerState:    &connectpb.PlayerState{IsPlaying: true, Track: &connectpb.ProvidedTrack{Uri: uri}},
+	})
+
+	first := p.connectDevices(time.Now()).ApiConnectNowPlaying
+	require.Empty(t, first.TrackName)
+	select {
+	case <-p.meta.cached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the track was never looked up")
+	}
+
+	got := p.connectDevices(time.Now()).ApiConnectNowPlaying
+	// echoMetadata names each track after its uri.
+	require.Equal(t, uri, got.TrackName)
+	require.Equal(t, "Artist", got.ArtistName)
+	require.Equal(t, "Album", got.AlbumName)
+	require.Equal(t, int64(1000), got.Duration)
+	require.Equal(t, [][]string{{uri}}, requests())
+	require.True(t, p.takeAwaitedMetadata(), "the app must be told that the track is now known")
+	require.False(t, p.takeAwaitedMetadata(), "only once")
+}
+
+func TestConnectDevicesKeepsWhatTheDeviceNamesAndDoesNotAskAgainAtOnce(t *testing.T) {
+	asked := make(chan struct{}, 10)
+	p := &AppPlayer{
+		ctx:      context.Background(),
+		app:      &App{deviceId: thisDevice, log: &librespot.NullLogger{}, cfg: &Config{}},
+		prodInfo: &ProductInfo{},
+		meta: &metaFetcher{
+			log: &librespot.NullLogger{}, cache: newTrackMetaCache(10), cached: make(chan struct{}, 1),
+			fetch: func(context.Context, *extmetadatapb.BatchedEntityRequest) (*extmetadatapb.BatchedExtensionResponse, error) {
+				asked <- struct{}{}
+				return nil, errors.New("refused")
+			},
+		},
+	}
+	state := func(b byte, meta map[string]string) *connectpb.Cluster {
+		return &connectpb.Cluster{PlayerState: &connectpb.PlayerState{Track: &connectpb.ProvidedTrack{Uri: trackUri(b), Metadata: meta}}}
+	}
+
+	// A device that names the title and cover costs no request.
+	p.setCluster(state(0x01, map[string]string{"title": "T", "image_url": "https://i.scdn.co/image/x"}))
+	require.Equal(t, "T", p.connectDevices(time.Now()).ApiConnectNowPlaying.TrackName)
+
+	// A refused lookup is not repeated by the next poll.
+	p.setCluster(state(0x02, nil))
+	p.connectDevices(time.Now())
+	select {
+	case <-asked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the track was never looked up")
+	}
+	p.connectDevices(time.Now())
+	select {
+	case <-asked:
+		t.Fatal("asked again at once")
+	case <-time.After(200 * time.Millisecond):
+	}
+	require.False(t, p.takeAwaitedMetadata())
+
+	// Without the metadata cache the answer stays as the device gave it.
+	p.meta = nil
+	require.Empty(t, p.connectDevices(time.Now()).ApiConnectNowPlaying.TrackName)
 }

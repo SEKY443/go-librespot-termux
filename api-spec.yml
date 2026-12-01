@@ -858,8 +858,12 @@ components:
       x-go-name: ApiConnectNowPlaying
       description: The cluster's player state, as reported by the active device
       type: object
-      required: [ context_uri, track_uri, track_name, artist_name, album_name, paused, playing, position, duration ]
+      required: [ context_uri, track_uri, track_name, artist_name, album_name, album_cover_url, paused, playing, position, duration ]
       properties:
+        album_cover_url:
+          description: Cover image URL, null when the active device names none
+          type: string
+          nullable: true
         context_uri:
           type: string
         track_uri:

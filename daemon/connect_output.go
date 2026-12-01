@@ -1,7 +1,9 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -25,6 +27,10 @@ var ErrRemote = errors.New("connect-state request refused")
 // connectControlTimeout bounds a request made to the connect-state service for
 // another device.
 const connectControlTimeout = 15 * time.Second
+
+// remoteMetaRetry is how long a track that was looked up for the cluster and is
+// still unknown waits before it is asked for again.
+const remoteMetaRetry = 30 * time.Second
 
 // maxRemoteVolume is the top of the volume scale of the Connect protocol.
 const maxRemoteVolume = 65535
@@ -83,19 +89,102 @@ func (p *AppPlayer) connectDevices(now time.Time) *ApiConnectDevices {
 		}
 
 		resp.ApiConnectNowPlaying = &ApiConnectNowPlaying{
-			ContextUri: ps.GetContextUri(),
-			TrackUri:   ps.GetTrack().GetUri(),
-			TrackName:  meta["title"],
-			ArtistName: meta["artist_name"],
-			AlbumName:  meta["album_title"],
-			Paused:     ps.GetIsPaused(),
-			Playing:    ps.GetIsPlaying() && !ps.GetIsPaused(),
-			Position:   position,
-			Duration:   ps.GetDuration(),
+			AlbumCoverUrl: p.clusterCoverUrl(meta),
+			ContextUri:    ps.GetContextUri(),
+			TrackUri:      ps.GetTrack().GetUri(),
+			TrackName:     meta["title"],
+			ArtistName:    meta["artist_name"],
+			AlbumName:     meta["album_title"],
+			Paused:        ps.GetIsPaused(),
+			Playing:       ps.GetIsPlaying() && !ps.GetIsPaused(),
+			Position:      position,
+			Duration:      ps.GetDuration(),
 		}
+		p.completeNowPlaying(resp.ApiConnectNowPlaying, now)
 	}
 
 	return resp
+}
+
+// completeNowPlaying fills what the active device left out of np from the
+// track's own metadata, looking that up when it is not cached yet: a device may
+// name little more than the uri of what it plays.
+func (p *AppPlayer) completeNowPlaying(np *ApiConnectNowPlaying, now time.Time) {
+	if p.meta == nil || p.prodInfo == nil || (np.TrackName != "" && np.AlbumCoverUrl != nil) {
+		return
+	}
+	if _, ok := metaExtensionKind(np.TrackUri); !ok {
+		return
+	}
+
+	media := p.meta.cache.get(np.TrackUri)
+	if media == nil {
+		p.lookUpRemoteTrack(np.TrackUri, now)
+		return
+	}
+
+	track := p.newApiResponseStatusMedia(media, 0)
+	np.TrackName = cmp.Or(np.TrackName, track.Name)
+	np.ArtistName = cmp.Or(np.ArtistName, strings.Join(track.ArtistNames, ", "))
+	np.AlbumName = cmp.Or(np.AlbumName, track.AlbumName)
+	np.AlbumCoverUrl = cmp.Or(np.AlbumCoverUrl, track.AlbumCoverUrl)
+	np.Duration = cmp.Or(np.Duration, int64(track.Duration))
+}
+
+// lookUpRemoteTrack fetches a cluster track's metadata off the player loop.
+// Runs on the Run goroutine.
+func (p *AppPlayer) lookUpRemoteTrack(uri string, now time.Time) {
+	if uri == p.remoteMetaUri && now.Sub(p.remoteMetaAt) < remoteMetaRetry {
+		return
+	}
+	p.remoteMetaUri, p.remoteMetaAt = uri, now
+
+	meta, log := p.meta, p.app.log
+	p.goDetached(metaFetchTimeout, func(ctx context.Context) {
+		if _, err := meta.fetchBatch(ctx, []string{uri}); err != nil {
+			log.WithError(err).Warn("failed fetching metadata of another device's track")
+		}
+	})
+}
+
+// takeAwaitedMetadata reports, once, that a track looked up for the cluster has
+// arrived, which makes the cluster worth announcing again.
+func (p *AppPlayer) takeAwaitedMetadata() bool {
+	if p.meta == nil || p.remoteMetaUri == "" || p.meta.cache.get(p.remoteMetaUri) == nil {
+		return false
+	}
+	p.remoteMetaUri = ""
+	return true
+}
+
+// emitCluster announces the latest cluster to API clients.
+func (p *AppPlayer) emitCluster() {
+	if resp := p.connectDevices(time.Now()); resp != nil {
+		p.app.server.Emit(&ApiEvent{Type: ApiEventTypeCluster, Data: resp})
+	}
+}
+
+// clusterCoverUrl returns the web address of the cover named by a cluster
+// track's metadata, preferring the larger ones, or nil.
+func (p *AppPlayer) clusterCoverUrl(meta map[string]string) *string {
+	for _, key := range []string{"image_large_url", "image_xlarge_url", "image_url"} {
+		value := meta[key]
+		if strings.HasPrefix(value, "https://") {
+			return &value
+		}
+
+		id, found := strings.CutPrefix(value, "spotify:image:")
+		if !found || p.prodInfo == nil {
+			continue
+		}
+		if fileId, err := hex.DecodeString(id); err == nil && len(fileId) > 0 {
+			if url := p.prodInfo.ImageUrl(fileId); url != nil {
+				return url
+			}
+		}
+	}
+
+	return nil
 }
 
 // remoteDevice checks that id names a device of the latest cluster, other than

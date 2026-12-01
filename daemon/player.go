@@ -48,6 +48,12 @@ type AppPlayer struct {
 	cluster   *connectpb.Cluster
 	clusterAt time.Time
 
+	// remoteMetaUri is the cluster track last looked up because the active
+	// device named no title or cover for it, until it has been announced, and
+	// remoteMetaAt when it was asked for. Run goroutine only.
+	remoteMetaUri string
+	remoteMetaAt  time.Time
+
 	ctx    context.Context
 	cancel context.CancelFunc
 
@@ -269,9 +275,7 @@ func (p *AppPlayer) handleDealerMessage(msg dealer.Message) error {
 		}
 
 		p.setCluster(clusterUpdate.Cluster)
-		if resp := p.connectDevices(time.Now()); resp != nil {
-			p.app.server.Emit(&ApiEvent{Type: ApiEventTypeCluster, Data: resp})
-		}
+		p.emitCluster()
 
 		if !p.state.active {
 			p.state.lastClusterTimestamp = clusterUpdate.Cluster.GetPlayerState().GetTimestamp()
@@ -1326,6 +1330,9 @@ func (p *AppPlayer) serve(
 			p.prefetchWindowMetadata()
 		case <-metaCached:
 			p.emitQueue()
+			if p.takeAwaitedMetadata() {
+				p.emitCluster()
+			}
 		case <-p.sleepTimer.C:
 			// Cleared before pause(), whose own updateState call picks this
 			// up - so the app stops showing the timer as active in the same
