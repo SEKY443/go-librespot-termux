@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -164,12 +165,25 @@ func (p *AppPlayer) emitCluster() {
 	}
 }
 
+// isSpotifyImageUrl reports whether value is an https address on one of
+// Spotify's image hosts. The metadata comes from another device, so an address
+// anywhere else is not handed on for API clients to load.
+func isSpotifyImageUrl(value string) bool {
+	u, err := url.Parse(value)
+	if err != nil || u.Scheme != "https" || u.User != nil {
+		return false
+	}
+
+	host := strings.ToLower(u.Hostname())
+	return strings.HasSuffix(host, ".scdn.co") || strings.HasSuffix(host, ".spotifycdn.com")
+}
+
 // clusterCoverUrl returns the web address of the cover named by a cluster
 // track's metadata, preferring the larger ones, or nil.
 func (p *AppPlayer) clusterCoverUrl(meta map[string]string) *string {
 	for _, key := range []string{"image_large_url", "image_xlarge_url", "image_url"} {
 		value := meta[key]
-		if strings.HasPrefix(value, "https://") {
+		if isSpotifyImageUrl(value) {
 			return &value
 		}
 
@@ -178,8 +192,8 @@ func (p *AppPlayer) clusterCoverUrl(meta map[string]string) *string {
 			continue
 		}
 		if fileId, err := hex.DecodeString(id); err == nil && len(fileId) > 0 {
-			if url := p.prodInfo.ImageUrl(fileId); url != nil {
-				return url
+			if cover := p.prodInfo.ImageUrl(fileId); cover != nil {
+				return cover
 			}
 		}
 	}

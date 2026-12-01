@@ -4,6 +4,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
 	"testing"
 	"time"
@@ -164,4 +165,49 @@ func TestConnectDevicesKeepsWhatTheDeviceNamesAndDoesNotAskAgainAtOnce(t *testin
 	// Without the metadata cache the answer stays as the device gave it.
 	p.meta = nil
 	require.Empty(t, p.connectDevices(time.Now()).ApiConnectNowPlaying.TrackName)
+}
+
+// The cover address comes from another device, so only Spotify's image hosts
+// are passed on to API clients.
+func TestClusterCoverUrl(t *testing.T) {
+	var info ProductInfo
+	require.NoError(t, xml.Unmarshal([]byte(
+		"<products><product><image-url>https://i.scdn.co/image/{file_id}</image-url></product></products>"), &info))
+	p := &AppPlayer{prodInfo: &info}
+
+	for _, tc := range []struct {
+		name, value, want string
+	}{
+		{"image host", "https://i.scdn.co/image/ab", "https://i.scdn.co/image/ab"},
+		{"cdn host", "https://image-cdn-ak.spotifycdn.com/image/ab", "https://image-cdn-ak.spotifycdn.com/image/ab"},
+		{"host case", "https://I.SCDN.CO/image/ab", "https://I.SCDN.CO/image/ab"},
+		{"image id", "spotify:image:ab12", "https://i.scdn.co/image/ab12"},
+		{"another host", "https://evil.example/image/ab", ""},
+		{"plain http", "http://i.scdn.co/image/ab", ""},
+		{"suffix in the name", "https://scdn.co.evil.example/ab", ""},
+		{"lookalike domain", "https://evilscdn.co/ab", ""},
+		{"user info", "https://i.scdn.co@evil.example/ab", ""},
+		{"backslash before at", "https://evil.example\\@i.scdn.co/ab", ""},
+		{"backslash in host", "https://evil.example\\.scdn.co/ab", ""},
+		{"not an id", "spotify:image:zz", ""},
+		{"empty", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := p.clusterCoverUrl(map[string]string{"image_url": tc.value})
+			if tc.want == "" {
+				require.Nil(t, got)
+				return
+			}
+			require.NotNil(t, got)
+			require.Equal(t, tc.want, *got)
+		})
+	}
+
+	// A refused larger image does not hide a good smaller one.
+	got := p.clusterCoverUrl(map[string]string{
+		"image_large_url": "https://evil.example/large",
+		"image_url":       "https://i.scdn.co/image/small",
+	})
+	require.NotNil(t, got)
+	require.Equal(t, "https://i.scdn.co/image/small", *got)
 }
